@@ -1,0 +1,379 @@
+name: Check App Presets
+
+on:
+  schedule:
+    # 12:30 UTC = 07:30 EST / 08:30 EDT (after locachy daily upstream check)
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: 'Optional single preset name (without .conf); empty checks all presets'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - 'apps/**'
+      - 'FORMAT'
+      - 'tools/**'
+      - '.github/workflows/check-presets.yml'
+  pull_request:
+    paths:
+      - 'apps/**'
+      - 'FORMAT'
+      - 'tools/**'
+      - '.github/workflows/check-presets.yml'
+
+concurrency:
+  group: check-presets-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  validate-and-discover:
+    name: Validate Catalog & Discover Presets
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      repo_presets: ${{ steps.export.outputs.repo_presets }}
+      aur_matrix: ${{ steps.export.outputs.aur_matrix }}
+      has_repo: ${{ steps.export.outputs.has_repo }}
+      has_aur: ${{ steps.export.outputs.has_aur }}
+      scoped: ${{ steps.scope.outputs.scoped }}
+    steps:
+      - name: Checkout locachy-apps
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+
+      - name: Checkout LOCachy helpers
+        uses: actions/checkout@v4
+        with:
+          repository: niuyuanzhao/locachy
+          ref: main
+          path: locachy
+
+      - name: Validate catalog format and schema
+        run: python3 -I tools/check.py locachy/src/link/locachy_apps.py
+
+      - name: Determine preset scope
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PRESET: ${{ inputs.preset }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          only=""
+          scoped="false"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_PRESET" ]; then
+            only="$INPUT_PRESET"
+            scoped="true"
+          elif [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_BASE_SHA" ] && [ -n "$PR_HEAD_SHA" ]; then
+            mapfile -t changed < <(git diff --name-only "$PR_BASE_SHA" "$PR_HEAD_SHA")
+            if [ "${#changed[@]}" -gt 0 ]; then
+              all_presets=true
+              names=()
+              for f in "${changed[@]}"; do
+                case "$f" in
+                  apps/*.conf)
+                    if [ -f "$f" ]; then
+                      base="${f#apps/}"
+                      names+=("${base%.conf}")
+                    fi
+                    ;;
+                  *)
+                    all_presets=false
+                    break
+                    ;;
+                esac
+              done
+              if [ "$all_presets" = true ] && [ "${#names[@]}" -gt 0 ]; then
+                IFS=,
+                only="${names[*]}"
+                unset IFS
+                scoped="true"
+              fi
+            fi
+          fi
+          echo "only=$only" >> "$GITHUB_OUTPUT"
+          echo "scoped=$scoped" >> "$GITHUB_OUTPUT"
+
+      - name: Discover repo/AUR presets and audit dependency closures
+        id: discover
+        env:
+          ONLY_PRESETS: ${{ steps.scope.outputs.only }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/discover-out
+          docker run --rm \
+            -e ONLY_PRESETS="$ONLY_PRESETS" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v /tmp/discover-out:/out \
+            archlinux:latest bash -euc '
+              set -o pipefail
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Sy --noconfirm python
+              extra_args=()
+              if [ -n "${ONLY_PRESETS:-}" ]; then
+                extra_args=(--only "$ONLY_PRESETS")
+              fi
+              python3 -I /repo/tools/verify-presets.py \
+                --locachy-src /repo/locachy/src \
+                --apps-dir /repo \
+                --providers /repo/tools/ci-providers.conf \
+                --discover \
+                "${extra_args[@]}" \
+                --matrix-out /out/matrix.json \
+                --report /out/discover.md
+            '
+
+      - name: Export discovered preset matrices
+        id: export
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          matrix_path = Path("/tmp/discover-out/matrix.json")
+          data = {"repo": [], "aur": []}
+          if matrix_path.is_file():
+              data = json.loads(matrix_path.read_text(encoding="utf-8"))
+          repo = data.get("repo") or []
+          aur = data.get("aur") or []
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"repo_presets={json.dumps(repo)}\n")
+              fh.write(f"aur_matrix={json.dumps(aur)}\n")
+              fh.write(f"has_repo={'true' if repo else 'false'}\n")
+              fh.write(f"has_aur={'true' if aur else 'false'}\n")
+          PY
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f /tmp/discover-out/discover.md ]; then
+            cat /tmp/discover-out/discover.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload discovery report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-discover
+          path: /tmp/discover-out/discover.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-repo-presets:
+    name: Verify Repo Presets
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: validate-and-discover
+    if: always() && needs.validate-and-discover.outputs.has_repo == 'true'
+    steps:
+      - name: Checkout locachy-apps
+        uses: actions/checkout@v4
+
+      - name: Checkout LOCachy helpers
+        uses: actions/checkout@v4
+        with:
+          repository: niuyuanzhao/locachy
+          ref: main
+          path: locachy
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Install and verify repo presets in Arch Linux container
+        env:
+          REPO_PRESETS_JSON: ${{ needs.validate-and-discover.outputs.repo_presets }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/repo-out
+          docker run --rm \
+            -e REPO_PRESETS_JSON="$REPO_PRESETS_JSON" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v /tmp/repo-out:/out \
+            archlinux:latest bash -euc '
+              set -o pipefail
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Syu --noconfirm python binutils
+              mapfile -t presets < <(python3 -I -c "import json, os; print(\"\n\".join(json.loads(os.environ[\"REPO_PRESETS_JSON\"])))")
+              python3 -I /repo/tools/verify-presets.py \
+                --locachy-src /repo/locachy/src \
+                --apps-dir /repo \
+                --verify-repo "${presets[@]}" \
+                --report /out/repo.md
+            '
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f /tmp/repo-out/repo.md ]; then
+            cat /tmp/repo-out/repo.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload repo report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-repo
+          path: /tmp/repo-out/repo.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  verify-aur-preset:
+    name: Build & Verify AUR (${{ matrix.preset }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: validate-and-discover
+    if: always() && needs.validate-and-discover.outputs.has_aur == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: ${{ fromJson(needs.validate-and-discover.outputs.aur_matrix) }}
+    steps:
+      - name: Checkout locachy-apps
+        uses: actions/checkout@v4
+
+      - name: Checkout LOCachy helpers
+        uses: actions/checkout@v4
+        with:
+          repository: niuyuanzhao/locachy
+          ref: main
+          path: locachy
+
+      - name: Free runner disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Build, install, and verify AUR preset in Arch Linux container
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/aur-out
+          docker run --rm --cap-add=SYS_PTRACE --cap-add=SYS_NICE \
+            -e PRESET="$PRESET" \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            -v /tmp/aur-out:/out \
+            archlinux:latest bash -euc '
+              set -o pipefail
+              pacman-key --init
+              pacman-key --populate archlinux
+              pacman -Syu --noconfirm base-devel git python binutils
+              python3 -I /repo/tools/verify-presets.py \
+                --locachy-src /repo/locachy/src \
+                --apps-dir /repo \
+                --providers /repo/tools/ci-providers.conf \
+                --verify-aur "$PRESET" \
+                --report /out/aur.md
+            '
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f /tmp/aur-out/aur.md ]; then
+            cat /tmp/aur-out/aur.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload AUR report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: report-aur-${{ matrix.preset }}
+          path: /tmp/aur-out/aur.md
+          if-no-files-found: ignore
+          retention-days: 7
+
+  report-issue:
+    name: Update Preset Drift Issue
+    runs-on: ubuntu-latest
+    needs:
+      - validate-and-discover
+      - verify-repo-presets
+      - verify-aur-preset
+    if: >-
+      always() &&
+      (github.event_name == 'schedule' ||
+       github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+    permissions:
+      issues: write
+    steps:
+      - name: Download reports
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: /tmp/all-reports
+          pattern: report-*
+
+      - name: Open, update, or close tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          DISCOVER_RESULT: ${{ needs.validate-and-discover.result }}
+          REPO_RESULT: ${{ needs.verify-repo-presets.result }}
+          AUR_RESULT: ${{ needs.verify-aur-preset.result }}
+          SCOPED: ${{ needs.validate-and-discover.outputs.scoped }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$SCOPED" = "true" ]; then
+            echo "Scoped single-preset run; skipping full tracking issue update."
+            exit 0
+          fi
+
+          LABEL="preset-drift"
+          gh label create "$LABEL" \
+            --description "Live upstream Arch/AUR drift broke an app preset or build" \
+            --color "d93f0b" --force >/dev/null
+
+          EXISTING=$(gh issue list --label "$LABEL" --state open --json number --jq '.[0].number // empty')
+
+          ok() {
+            [ "$1" = "success" ] || [ "$1" = "skipped" ]
+          }
+
+          if [ "$DISCOVER_RESULT" = "success" ] && ok "$REPO_RESULT" && ok "$AUR_RESULT"; then
+            if [ -n "$EXISTING" ]; then
+              printf 'App preset packaging & build check passed again on commit `%s` (%s). Closing automatically.\n\nRun: %s\n' \
+                "${COMMIT_SHA:0:7}" "$EVENT_NAME" "$RUN_URL" > /tmp/close-body.md
+              gh issue comment "$EXISTING" --body-file /tmp/close-body.md
+              gh issue close "$EXISTING" --reason completed
+            fi
+            exit 0
+          fi
+
+          {
+            printf 'App preset packaging & build check failed (`%s`, commit `%s`).\n\n' "$EVENT_NAME" "${COMMIT_SHA:0:7}"
+            printf -- '- **validate-and-discover**: `%s`\n' "$DISCOVER_RESULT"
+            printf -- '- **verify-repo-presets**: `%s`\n' "$REPO_RESULT"
+            printf -- '- **verify-aur-preset**: `%s`\n' "$AUR_RESULT"
+            printf -- '- **Workflow run**: %s\n\n' "$RUN_URL"
+            for f in $(find /tmp/all-reports -type f -name '*.md' 2>/dev/null | sort); do
+              cat "$f"
+              printf '\n'
+            done
+          } > /tmp/issue-body.md
+
+          if [ -n "$EXISTING" ]; then
+            gh issue edit "$EXISTING" --body-file /tmp/issue-body.md
+            gh issue comment "$EXISTING" --body "Still failing in ${RUN_URL} (\`discover=${DISCOVER_RESULT}\`, \`repo=${REPO_RESULT}\`, \`aur=${AUR_RESULT}\`). Issue body updated with the latest summary."
+          else
+            gh issue create \
+              --title "Preset drift detected in app preset check" \
+              --label "$LABEL" \
+              --body-file /tmp/issue-body.md
+          fi

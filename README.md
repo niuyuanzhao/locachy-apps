@@ -73,6 +73,38 @@ uninstall them. See `src/tools/APPS.md` in the LOCachy source.
 Window, network and lifecycle tests are not account-login or authenticated
 agent-terminal acceptance; those need a real account and separate verification.
 
+## Preset packaging checks and CI
+
+Inside an Arch Linux environment with a LOCachy source checkout next to this
+one, `tools/verify-presets.py` checks presets against live Arch repositories
+and the AUR using LOCachy's own `locachy_apps.py` and `locachy_aur.py`:
+
+```
+python3 -I tools/verify-presets.py --discover --matrix-out /tmp/matrix.json
+python3 -I tools/verify-presets.py --verify-repo <preset ...>
+python3 -I tools/verify-presets.py --verify-aur <preset>
+```
+
+The GitHub Actions workflow `.github/workflows/check-presets.yml` runs these
+checks daily, on pull requests, and on manual dispatch (for all presets or one
+named preset):
+
+- catalog format and key schema validation via `locachy_apps.py`;
+- Arch repository and transitive AUR dependency resolution (including virtual
+  `provides` through `locachy_aur.py`): unambiguous single-provider virtual
+  dependencies resolve automatically, while multi-provider AUR dependencies
+  use explicit recorded choices in `tools/ci-providers.conf` (the same
+  `KEY=VALUE` format as `/etc/locachy/aur-providers.conf`) and fail closed
+  with the full candidate list when unrecorded or stale;
+- building AUR packages and their AUR dependencies with `makepkg`, installing
+  repo and built packages plus `extras`, and checking the preset's `command`,
+  declared `.desktop` files, and ELF shared-library resolution (`ldd`).
+
+Packaging CI catches upstream renames, missing dependencies, unrecorded
+multi-provider AUR ambiguities, broken AUR builds, and soname mismatches. It
+does not start a graphical session: rendering, audio, portals, and account
+login still require verification in a VM or on a real machine.
+
 ## License
 
 Copyright (C) 2026 Yuanzhao Niu. GPL-3.0-or-later, as LOCachy itself: see
