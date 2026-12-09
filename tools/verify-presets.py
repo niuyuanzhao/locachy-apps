@@ -382,15 +382,74 @@ def check_command_and_desktops(preset):
     return target
 
 
-def check_elf_ldd(pkg_names):
-    """Mirror locachy-app's ELF ldd check on regular ELF executables with PT_INTERP."""
+_FILES_DB_SYNCED = False
+_SONAME_PROVIDERS_CACHE = {}
+
+
+def package_optdepends(pkg):
+    """Return bare package names declared in Optional Deps of an installed package."""
+    proc = run_cmd(["pacman", "-Qi", "--", pkg], env=dict(os.environ, LC_ALL="C"), timeout=30)
+    if proc.returncode != 0:
+        return set()
+    opts = set()
+    in_opt = False
+    for raw in proc.stdout.decode("utf-8", errors="replace").splitlines():
+        if raw.startswith("Optional Deps"):
+            in_opt = True
+            val = raw.split(":", 1)[1].strip()
+        elif in_opt and raw.startswith(" "):
+            val = raw.strip()
+        else:
+            in_opt = False
+            continue
+        if not val or val == "None":
+            continue
+        # Format: "pkg: description [installed]" or "pkg>=1.0: description"
+        name = val.split(":", 1)[0].split()[0]
+        name = re.split(r"[<>=]", name, maxsplit=1)[0].strip()
+        if name:
+            opts.add(name)
+    return opts
+
+
+def soname_providers(soname):
+    """Return repo package names providing a library filename via pacman -F."""
+    global _FILES_DB_SYNCED
+    if soname in _SONAME_PROVIDERS_CACHE:
+        return _SONAME_PROVIDERS_CACHE[soname]
+    if not _FILES_DB_SYNCED:
+        sync = run_cmd(["pacman", "-Fy", "--noconfirm"], env=dict(os.environ, LC_ALL="C"), timeout=180)
+        _FILES_DB_SYNCED = sync.returncode == 0
+    providers = set()
+    if _FILES_DB_SYNCED:
+        proc = run_cmd(["pacman", "-F", "--machinereadable", "--", soname],
+                       env=dict(os.environ, LC_ALL="C"), timeout=60)
+        if proc.returncode == 0:
+            for line in proc.stdout.decode("utf-8", errors="replace").splitlines():
+                parts = line.split("\x00")
+                if len(parts) >= 4 and parts[3].rsplit("/", 1)[-1] == soname:
+                    providers.add(parts[1])
+    _SONAME_PROVIDERS_CACHE[soname] = providers
+    return providers
+
+
+def check_elf_ldd(pkg_names, *, cmd_target=None, allow_optdepends=False):
+    """Mirror locachy-app's ELF ldd check on regular ELF executables with PT_INTERP.
+
+    When allow_optdepends is True (used for official Arch repo packages), a
+    missing shared library on a non-command auxiliary ELF (such as an optional
+    plug-in) is exempted only when Arch's pacman files database proves it is
+    provided by a package listed in the package's own Optional Deps.
+    """
     missing = set()
     checked_bins = 0
     seen_pkgs = []
+    resolved_cmd = os.path.realpath(cmd_target) if cmd_target else None
     for pkg in pkg_names:
         if pkg in seen_pkgs:
             continue
         seen_pkgs.append(pkg)
+        optdeps = None
         proc = run_cmd(["pacman", "-Qlq", "--", pkg], timeout=60)
         if proc.returncode != 0:
             raise RuntimeError(f"pacman -Qlq {pkg} failed:\n{tail_lines(proc.stdout.decode('utf-8', 'replace'))}")
@@ -413,12 +472,25 @@ def check_elf_ldd(pkg_names):
             if b"program interpreter" not in re_proc.stdout:
                 continue
             checked_bins += 1
+            is_cmd = resolved_cmd is not None and os.path.realpath(p) == resolved_cmd
             ldd_proc = run_cmd(["ldd", p], env=dict(os.environ, LC_ALL="C"), timeout=60)
             out = ldd_proc.stdout.decode("utf-8", errors="replace")
             for line in out.splitlines():
                 m = MISSING_LDD_RE.match(line)
-                if m:
-                    missing.add(f"{pkg}: {p} -> {m.group(1)} => not found")
+                if not m:
+                    continue
+                soname = m.group(1)
+                if allow_optdepends and not is_cmd:
+                    if optdeps is None:
+                        optdeps = package_optdepends(pkg)
+                    if optdeps:
+                        matched = sorted(soname_providers(soname) & optdeps)
+                        if matched:
+                            sys.stdout.write(
+                                f"note: {pkg}: {p} -> {soname} provided by optdepends ({', '.join(matched)})\n"
+                            )
+                            continue
+                missing.add(f"{pkg}: {p} -> {soname} => not found")
     if missing:
         raise RuntimeError("missing shared libraries:\n" + "\n".join(sorted(missing)))
     return checked_bins
@@ -757,7 +829,7 @@ def cmd_verify_repo(args, apps_mod, _aur_mod):
             pacman_install(to_install)
             ver = pacman_local_version(pkg) or pacman_sync_version(pkg) or "-"
             cmd_target = check_command_and_desktops(preset)
-            checked_bins = check_elf_ldd([pkg])
+            checked_bins = check_elf_ldd([pkg], cmd_target=cmd_target, allow_optdepends=True)
             rows.append({
                 "preset": name,
                 "package": pkg,
@@ -826,9 +898,14 @@ def cmd_verify_aur(args, apps_mod, aur_mod):
         )
         cmd_target = check_command_and_desktops(preset)
 
-        # Check ELF shared library resolution for the target package and all built AUR runtime deps.
-        ldd_targets = [resolved_main] + [p for p in built_pkg_names if p != resolved_main]
-        checked_bins = check_elf_ldd(ldd_targets)
+        # Check ELF shared library resolution: strict on AUR-built packages
+        # (matching locachy-app), optdepends-aware on a repo main package.
+        if pkg_in_repo:
+            checked_bins = check_elf_ldd([resolved_main], cmd_target=cmd_target, allow_optdepends=True)
+            checked_bins += check_elf_ldd(built_pkg_names, cmd_target=cmd_target, allow_optdepends=False)
+        else:
+            ldd_targets = [resolved_main] + [p for p in built_pkg_names if p != resolved_main]
+            checked_bins = check_elf_ldd(ldd_targets, cmd_target=cmd_target, allow_optdepends=False)
         rows.append({
             "preset": name,
             "package": pkg,
